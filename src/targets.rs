@@ -98,36 +98,74 @@ pub fn select(panes: &[PaneInfo], tab_id: &str, places: &[PanePlace], home: &str
         .into_iter()
         .map(|p| Target {
             pane_id: p.pane_id.clone(),
-            name: truncate(&printable(&p.label).unwrap_or_default(), LABEL_WIDTH),
+            name: truncate(&printable_text(&p.label).unwrap_or_default(), LABEL_WIDTH),
             label: truncate(&label(p), LABEL_WIDTH),
-            agent: truncate(&printable(&p.agent).unwrap_or_default(), LABEL_WIDTH),
-            cwd: tilde(&printable(&p.cwd).unwrap_or_default(), home),
+            agent: truncate(&printable_text(&p.agent).unwrap_or_default(), LABEL_WIDTH),
+            cwd: tilde(&printable_path(&p.cwd).unwrap_or_default(), home),
             selected: true,
         })
         .collect()
 }
 
-/// `s` made safe to draw on one line: control characters (line breaks,
-/// escape sequences) become spaces. None if nothing visible is left.
-fn printable(s: &Option<String>) -> Option<String> {
-    let s = s.as_deref()?.replace(char::is_control, " ");
+/// `s` made safe to draw on one line: control characters and line breaks
+/// become `stand_in`, and invisible characters that reorder or pad the text
+/// are dropped (not the joiners, which hold emoji together). None if nothing
+/// visible is left.
+fn printable(s: &Option<String>, stand_in: char) -> Option<String> {
+    let s: String = s
+        .as_deref()?
+        .trim()
+        .chars()
+        .filter(|c| !is_invisible_format(*c))
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => stand_in,
+            c if c.is_control() => stand_in,
+            c => c,
+        })
+        .collect();
     let s = s.trim();
-    (s.width() > 0).then(|| s.to_string())
+    let visible = s.split_whitespace().any(|word| word.width() > 0);
+    visible.then(|| s.to_string())
+}
+
+/// A name, title or agent: control characters become spaces.
+fn printable_text(s: &Option<String>) -> Option<String> {
+    printable(s, ' ')
+}
+
+/// A path: control characters become U+FFFD, to tell it from one with spaces.
+fn printable_path(s: &Option<String>) -> Option<String> {
+    printable(s, '\u{fffd}')
+}
+
+/// Text direction controls and zero-width spaces.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// The pane's name, else the terminal title, else the agent, else the last
 /// part of the cwd, else the id.
 fn label(p: &PaneInfo) -> String {
-    if let Some(name) = printable(&p.label) {
+    if let Some(name) = printable_text(&p.label) {
         return name;
     }
-    if let Some(title) = printable(&p.terminal_title_stripped) {
+    if let Some(title) = printable_text(&p.terminal_title_stripped) {
         return title;
     }
-    if let Some(agent) = printable(&p.agent) {
+    if let Some(agent) = printable_text(&p.agent) {
         return agent;
     }
-    if let Some(cwd) = printable(&p.cwd) {
+    if let Some(cwd) = printable_path(&p.cwd) {
         let base = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(&cwd);
         if !base.is_empty() {
             return base.to_string();
@@ -147,17 +185,25 @@ fn tilde(path: &str, home: &str) -> String {
 }
 
 /// `s` cut to `width` columns, ending in "…" when cut. Cuts between grapheme
-/// clusters, so emoji and accented letters stay whole. Measures whole strings:
+/// clusters, so emoji and accented letters stay whole, and measures clusters:
 /// the width of an emoji sequence is not the sum of its characters'.
-fn truncate(s: &str, width: usize) -> String {
+pub fn truncate(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_string();
     }
-    s.grapheme_indices(true)
-        .map(|(end, _)| format!("{}…", &s[..end]))
-        .take_while(|cut| cut.width() <= width)
-        .last()
-        .unwrap_or_default()
+    if width == 0 {
+        return String::new();
+    }
+    let mut end = 0;
+    let mut used = "…".width();
+    for (start, cluster) in s.grapheme_indices(true) {
+        used += cluster.width();
+        if used > width {
+            break;
+        }
+        end = start + cluster.len();
+    }
+    format!("{}…", &s[..end])
 }
 
 /// The first pane id in `HERDR_PLUGIN_CONTEXT_JSON`: the tiled pane under the popup.
@@ -310,6 +356,8 @@ mod tests {
             assert!(!s.contains(char::is_control), "{s:?}");
             assert!(s.starts_with('A') && s.ends_with('B'), "{s:?}");
         }
+        assert_eq!(t.name, "A    [2J B");
+        assert_eq!(t.cwd, "A\u{fffd}\u{fffd}\u{fffd}\u{fffd}[2J\u{fffd}B");
         p.label = None;
         p.terminal_title_stripped = bad;
         assert!(!label(&p).contains(char::is_control));
@@ -318,8 +366,29 @@ mod tests {
     #[test]
     fn an_invisible_name_counts_as_unset() {
         let mut p = pane("w1:p1", "w1:t1");
-        p.label = Some("\u{200b}".into());
-        assert_eq!(select(&[p], "w1:t1", &[], "")[0].name, "");
+        for name in ["\u{200b}", "\u{200b} \u{200b}", "\u{200d} \u{200d}", "\r\n"] {
+            p.label = Some(name.into());
+            let targets = select(std::slice::from_ref(&p), "w1:t1", &[], "");
+            assert_eq!(targets[0].name, "", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn text_direction_controls_and_line_separators_are_removed() {
+        let text = |s: &str| printable_text(&Some(s.into())).unwrap();
+        assert_eq!(text("A\u{202e}1\u{2066}2\u{200f}3"), "A123");
+        assert_eq!(text("a\u{2028}b\u{2029}c"), "a b c");
+        assert_eq!(text("👩‍💻 ❤️"), "👩‍💻 ❤️"); // joiners stay
+    }
+
+    #[test]
+    fn truncating_takes_time_in_proportion_to_the_length() {
+        // Zero-width clusters never use up the width. Quadratic work would
+        // take minutes here.
+        let s = "\u{200b}".repeat(300_000) + "12345678901234567";
+        let start = std::time::Instant::now();
+        assert!(truncate(&s, 16).ends_with("123456789012345…"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

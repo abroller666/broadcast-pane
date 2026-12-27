@@ -141,8 +141,15 @@ fn draw_console(targets: &[Target], echo: &Echo) {
     let _ = out.flush();
 }
 
-/// Columns kept for the cwd on a narrow screen, by shortening pane names.
+/// Columns kept for the cwd on a narrow screen, by shortening pane names and
+/// then agents.
 const CWD_ROOM: usize = 12;
+/// What is left of a long agent on a narrow screen, in columns.
+const MIN_AGENT_WIDTH: usize = 6;
+/// Columns taken by the mark and number at the start of a row.
+const ROW_START: usize = 4;
+/// Columns between the parts of a row.
+const GAP: usize = 2;
 
 /// Column widths of the picker, the same for every row. They come from all
 /// panes, not just the shown ones, so scrolling keeps them.
@@ -150,6 +157,7 @@ struct Columns {
     /// The most the id and name may take.
     id_room: usize,
     id: usize,
+    /// 0 when no pane has an agent: the column is left out.
     agent: usize,
 }
 
@@ -157,10 +165,16 @@ impl Columns {
     fn new(targets: &[Target], screen_cols: usize) -> Self {
         let widest =
             |width: &dyn Fn(&Target) -> usize| targets.iter().map(width).max().unwrap_or(0);
-        let agent = widest(&|t| t.agent.width()).max(8);
         let cwd = widest(&|t| t.cwd.width()).min(CWD_ROOM);
-        // The mark and number take 4 columns, the gaps around the agent 3.
-        let id_room = screen_cols.saturating_sub(4 + agent + 3 + cwd);
+        let room = screen_cols.saturating_sub(ROW_START + GAP + cwd);
+        // The agent may take what the shortest names leave.
+        let agent = widest(&|t| t.agent.width());
+        let agent_room = room.saturating_sub(widest(&|t| t.id_and_name(0).width()) + GAP);
+        let agent = agent.min(agent_room.max(MIN_AGENT_WIDTH));
+        let id_room = match agent {
+            0 => room,
+            _ => room.saturating_sub(agent + GAP),
+        };
         let id = widest(&|t| t.id_and_name(id_room).width());
         Self { id_room, id, agent }
     }
@@ -184,13 +198,12 @@ fn list_row(i: usize, t: &Target, columns: &Columns, highlighted: bool) -> Strin
     } else {
         "○"
     };
-    format!(
-        "{style}{mark} {} {}  {} {}\x1b[0m",
-        number(i),
-        pad(&t.id_and_name(columns.id_room), columns.id),
-        pad(&t.agent, columns.agent),
-        t.cwd
-    )
+    let id = pad(&t.id_and_name(columns.id_room), columns.id + GAP);
+    let agent = match columns.agent {
+        0 => String::new(),
+        width => pad(&targets::truncate(&t.agent, width), width + GAP),
+    };
+    format!("{style}{mark} {} {id}{agent}{}\x1b[0m", number(i), t.cwd)
 }
 
 /// The picker's keys, then one row per pane, scrolled to the cursor.
@@ -339,54 +352,96 @@ fn switch_to(state: &State, entrypoint: &str, height: usize) -> Result<(), Strin
     cmd.spawn().map(drop).map_err(|e| format!("spawn: {e}"))
 }
 
-/// The tab's panes with the saved selection applied, the saved state, and the
-/// screen height.
-fn load(herdr: &Herdr) -> Result<(Vec<Target>, State, usize), String> {
-    let mut state = state::load().unwrap_or_default();
+/// The two popups that hand over to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    Console,
+    Picker,
+}
+
+/// What a popup starts with.
+struct Session {
+    targets: Vec<Target>,
+    state: State,
+    screen_rows: usize,
+}
+
+/// The session `popup` starts with, or None when it takes over from the other
+/// popup and none of its panes are left.
+fn load(herdr: &Herdr, popup: Popup) -> Result<Option<Session>, String> {
+    let saved = state::load()?;
     let panes = herdr.list_panes()?;
-    if state.tab.is_empty() {
-        state.tab = current_tab(&panes)?;
-    }
-    let layout = tab_layout(herdr, &panes, &state.tab);
+    let tab = match &saved {
+        Some(state) => state.tab.clone(),
+        None => current_tab(&panes)?,
+    };
+    let layout = tab_layout(herdr, &panes, &tab);
     let screen_rows = layout.as_ref().map_or(24, |l| l.area.height as usize);
     // Without the layout, panes keep list order.
     let places = layout.map_or_else(Vec::new, |l| l.panes);
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut targets = targets::select(&panes, &state.tab, &places, &home);
+    let mut targets = targets::select(&panes, &tab, &places, &home);
+    restore(&mut targets, saved.as_ref(), popup)?;
     if targets.is_empty() {
-        return Err("no panes in this tab".into());
+        return match saved {
+            Some(_) => Ok(None),
+            None => Err("no panes in this tab".into()),
+        };
     }
-    for t in &mut targets {
-        t.selected = !state.deselected.contains(&t.pane_id);
-    }
-    Ok((targets, state, screen_rows))
+    let state = saved.unwrap_or_else(|| State {
+        tab,
+        ..Default::default()
+    });
+    Ok(Some(Session {
+        targets,
+        state,
+        screen_rows,
+    }))
 }
 
-fn deselected(targets: &[Target]) -> Vec<String> {
-    targets
-        .iter()
-        .filter(|t| !t.selected)
-        .map(|t| t.pane_id.clone())
-        .collect()
-}
-
-/// Drops the panes missing from `listed`, the panes the picker showed: one
-/// opened while it was up must not receive keys the user never aimed at it.
-fn keep_listed(targets: &mut Vec<Target>, listed: Option<&[String]>) {
-    if let Some(listed) = listed {
+/// Applies the selection `saved` by the other popup to the tab's panes. The
+/// picker lists them all, with panes opened since selected. The console keeps
+/// only those the picker listed: one opened while it was up must not receive
+/// keys the user never aimed at it.
+fn restore(targets: &mut Vec<Target>, saved: Option<&State>, popup: Popup) -> Result<(), String> {
+    let Some(saved) = saved else {
+        return Ok(()); // opened afresh: every pane
+    };
+    for t in targets.iter_mut() {
+        t.selected = !saved.deselected.contains(&t.pane_id);
+    }
+    if popup == Popup::Console {
+        // Missing when the plugin was updated while the picker was open.
+        let listed = saved
+            .listed
+            .as_ref()
+            .ok_or("the saved selection is incomplete; open the popup again")?;
         targets.retain(|t| listed.contains(&t.pane_id));
     }
+    Ok(())
+}
+
+/// Records the selection in `state` for `next` to `restore`.
+fn record(state: &mut State, targets: &[Target], next: Popup) {
+    let ids = |keep: &dyn Fn(&Target) -> bool| -> Vec<String> {
+        let kept = targets.iter().filter(|t| keep(t));
+        kept.map(|t| t.pane_id.clone()).collect()
+    };
+    state.deselected = ids(&|t| !t.selected);
+    state.listed = (next == Popup::Console).then(|| ids(&|_| true));
 }
 
 fn run_console() -> Result<(), String> {
     let herdr = Herdr::from_env()?;
-    let (mut targets, mut state, screen_rows) = load(&herdr)?;
-    // The picker lists every pane again, so this holds for one console only.
-    keep_listed(&mut targets, state.listed.take().as_deref());
-    if targets.is_empty() {
+    let Some(session) = load(&herdr, Popup::Console)? else {
         state::clear();
         return Ok(());
-    }
+    };
+    let Session {
+        mut targets,
+        mut state,
+        screen_rows,
+    } = session;
     let mut echo = std::mem::take(&mut state.echo);
     draw_console(&targets, &echo);
 
@@ -425,7 +480,7 @@ fn run_console() -> Result<(), String> {
         }
         match reserved {
             Some(input::PICK) => {
-                state.deselected = deselected(&targets);
+                record(&mut state, &targets, Popup::Picker);
                 state.echo = echo;
                 let height = picker_height(targets.len(), screen_rows);
                 return switch_to(&state, "picker", height);
@@ -442,7 +497,15 @@ fn run_console() -> Result<(), String> {
 
 fn run_picker() -> Result<(), String> {
     let herdr = Herdr::from_env()?;
-    let (mut targets, mut state, _) = load(&herdr)?;
+    let Some(session) = load(&herdr, Popup::Picker)? else {
+        state::clear();
+        return Ok(());
+    };
+    let Session {
+        mut targets,
+        mut state,
+        ..
+    } = session;
     let mut picker = Picker::default();
     draw_picker(&targets, &mut picker);
 
@@ -462,8 +525,7 @@ fn run_picker() -> Result<(), String> {
         match pick {
             Pick::Stay => draw_picker(&targets, &mut picker),
             Pick::Done => {
-                state.deselected = deselected(&targets);
-                state.listed = Some(targets.iter().map(|t| t.pane_id.clone()).collect());
+                record(&mut state, &targets, Popup::Console);
                 return switch_to(&state, "console", CONSOLE_HEIGHT);
             }
             Pick::Quit => {
@@ -523,9 +585,9 @@ mod tests {
         assert_eq!(
             picker_rows(&targets, 0, 80, 10),
             [
-                "● 1 w1:p1 (日本)  claude      /a",
-                "● 2 w1:p100       antigravity /b",
-                "● 3 w1:p2                     /c",
+                "● 1 w1:p1 (日本)  claude       /a",
+                "● 2 w1:p100       antigravity  /b",
+                "● 3 w1:p2                      /c",
             ]
         );
     }
@@ -553,7 +615,7 @@ mod tests {
         ];
         let rows = picker_rows(&targets, 0, 38, 10);
         assert!(rows[0].ends_with("/srv/prod"), "{rows:?}");
-        assert!(rows[2].contains("w1:p10 (1234…)"), "{rows:?}");
+        assert!(rows[2].contains("w1:p10 (12345…)"), "{rows:?}");
         assert!(rows[2].ends_with("/srv/prod"), "{rows:?}");
         // Too narrow for everything: the id and the start of the name stay.
         let rows = picker_rows(&targets, 0, 20, 10);
@@ -561,14 +623,90 @@ mod tests {
     }
 
     #[test]
-    fn console_leaves_out_panes_the_picker_did_not_list() {
-        let all = [target("w1:p1", "", "", ""), target("w1:p2", "", "", "")];
-        let mut targets = all.to_vec();
-        keep_listed(&mut targets, Some(&["w1:p1".to_string()]));
-        assert_eq!(targets, all[..1]);
-        // Opened without going through the picker: every pane.
-        let mut targets = all.to_vec();
-        keep_listed(&mut targets, None);
-        assert_eq!(targets, all);
+    fn a_long_agent_is_shortened_for_the_cwd_on_a_narrow_screen() {
+        let targets = [
+            target("w1:p1", "test", "claude", "/srv/prod"),
+            target("w1:p2", "", "abcdefghijklmnop", "/srv/test"),
+        ];
+        assert_eq!(
+            picker_rows(&targets, 0, 36, 10),
+            [
+                "● 1 w1:p1 (test)  claude   /srv/prod",
+                "● 2 w1:p2         abcdef…  /srv/test",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_agent_column_is_left_out_when_no_pane_has_one() {
+        let targets = [
+            target("w1:p1", "abcdefgh", "", "/srv/prod"),
+            target("w1:p2", "", "", "/srv/test"),
+        ];
+        assert_eq!(
+            picker_rows(&targets, 0, 27, 10),
+            ["● 1 w1:p1 (abc…)  /srv/prod", "● 2 w1:p2         /srv/test"]
+        );
+    }
+
+    fn panes(ids: &[&str]) -> Vec<Target> {
+        ids.iter().map(|id| target(id, "", "", "")).collect()
+    }
+
+    /// Hands `targets` over to `next` through the saved JSON, finding the
+    /// panes `now` in the tab.
+    fn hand_over(targets: &[Target], next: Popup, now: &[&str]) -> Vec<Target> {
+        let mut state = State::default();
+        record(&mut state, targets, next);
+        let json = serde_json::to_string(&state).unwrap();
+        let state: State = serde_json::from_str(&json).unwrap();
+        let mut targets = panes(now);
+        restore(&mut targets, Some(&state), next).unwrap();
+        targets
+    }
+
+    fn chosen(targets: &[Target]) -> Vec<&str> {
+        let chosen = targets.iter().filter(|t| t.selected);
+        chosen.map(|t| t.pane_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_pane_opened_during_the_picker_waits_for_the_next_one() {
+        let mut picker = panes(&["p1", "p2"]);
+        for t in &mut picker {
+            t.selected = false;
+        }
+        // p3 opens before the console is back.
+        let console = hand_over(&picker, Popup::Console, &["p3", "p1", "p2"]);
+        assert_eq!(console.len(), 2);
+        assert!(chosen(&console).is_empty());
+        // The next picker adds it, selected.
+        let picker = hand_over(&console, Popup::Picker, &["p3", "p1", "p2"]);
+        assert_eq!(picker.len(), 3);
+        assert_eq!(chosen(&picker), ["p3"]);
+        let console = hand_over(&picker, Popup::Console, &["p3", "p1", "p2"]);
+        assert_eq!(chosen(&console), ["p3"]);
+    }
+
+    #[test]
+    fn the_console_is_left_with_nothing_when_its_panes_are_gone() {
+        assert!(hand_over(&panes(&["p1"]), Popup::Console, &["p2"]).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_console_sends_to_every_pane() {
+        let mut targets = panes(&["p1", "p2"]);
+        restore(&mut targets, None, Popup::Console).unwrap();
+        assert_eq!(chosen(&targets), ["p1", "p2"]);
+    }
+
+    #[test]
+    fn the_console_refuses_a_selection_without_the_listed_panes() {
+        // As saved by the picker of v0.1.6.
+        let old = r#"{"tab":"t","deselected":["p1"],"echo":{"last":[],"line":[],"cursor":0}}"#;
+        let old: State = serde_json::from_str(old).unwrap();
+        let mut targets = panes(&["p1", "p2"]);
+        assert!(restore(&mut targets, Some(&old), Popup::Console).is_err());
+        assert!(restore(&mut targets, Some(&old), Popup::Picker).is_ok());
     }
 }
