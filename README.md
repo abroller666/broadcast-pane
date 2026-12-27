@@ -45,8 +45,9 @@ there goes to every pane of the current tab (or the panes you choose).
   - `Enter`, `Esc`, or `Ctrl+]` go back to typing, with the line you were
     typing intact.
   - Panes are numbered by position, top to bottom, then left to right. Each
-    row shows the pane's name (set with `prefix+P`; otherwise the terminal
-    title, the agent, or the last part of the cwd), its agent, and its cwd.
+    row shows the pane's ID, its name (set with `prefix+P`; otherwise the
+    terminal title, the agent, or the last part of the cwd), its agent, and
+    its cwd.
   - The choice lasts until the popup closes; the next popup starts with every
     pane again.
 - **See what you typed**: the popup shows the line being typed and the

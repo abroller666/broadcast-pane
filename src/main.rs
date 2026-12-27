@@ -141,8 +141,9 @@ fn draw_console(targets: &[Target], echo: &Echo) {
     let _ = out.flush();
 }
 
-/// One pane of the picker: selected mark, number key, name, agent, cwd.
-fn list_row(i: usize, t: &Target, highlighted: bool) -> String {
+/// One pane of the picker: selected mark, number key, pane id (padded to
+/// `id_width`), name, agent, cwd.
+fn list_row(i: usize, t: &Target, id_width: usize, highlighted: bool) -> String {
     let style = match (highlighted, t.selected) {
         (true, _) => "\x1b[7m",
         (false, true) => "",
@@ -155,8 +156,9 @@ fn list_row(i: usize, t: &Target, highlighted: bool) -> String {
     };
     let pad = " ".repeat(targets::LABEL_WIDTH.saturating_sub(t.label.width()));
     format!(
-        "{style}{mark} {} {}{pad}  {:<8} {}\x1b[0m",
+        "{style}{mark} {} {:<id_width$}  {}{pad}  {:<8} {}\x1b[0m",
         number(i),
+        t.pane_id,
         t.label,
         t.agent,
         t.cwd
@@ -181,9 +183,11 @@ fn draw_picker(targets: &[Target], picker: &mut Picker) {
     let mut screen = format!(
         "\x1b[?7l\x1b[?25l\x1b[2J\x1b[H\x1b[1;36mselect\x1b[0m{scroll}  \x1b[2m↑↓: move  ␣: toggle  a: all  ⏎: done\x1b[0m"
     );
+    // Over all panes, not just the shown ones, so scrolling keeps the columns.
+    let id_width = targets.iter().map(|t| t.pane_id.width()).max().unwrap_or(0);
     for i in shown {
         screen.push_str("\r\n");
-        screen.push_str(&list_row(i, &targets[i], i == picker.cursor));
+        screen.push_str(&list_row(i, &targets[i], id_width, i == picker.cursor));
     }
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(screen.as_bytes());
@@ -434,5 +438,20 @@ mod tests {
         assert_eq!(picker_height(4, 50), 7);
         assert_eq!(picker_height(30, 50), 25);
         assert_eq!(picker_height(4, 6), 5);
+    }
+
+    #[test]
+    fn list_rows_show_pane_ids_in_an_aligned_column() {
+        let target = |id: &str| Target {
+            pane_id: id.into(),
+            label: "name".into(),
+            agent: String::new(),
+            cwd: String::new(),
+            selected: true,
+        };
+        let short = list_row(0, &target("w1:p1"), 6, false);
+        let long = list_row(1, &target("w1:p12"), 6, false);
+        assert!(short.contains(" 1 w1:p1   name"), "{short:?}");
+        assert!(long.contains(" 2 w1:p12  name"), "{long:?}");
     }
 }
