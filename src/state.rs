@@ -15,6 +15,10 @@ pub struct State {
     /// Panes the user turned off. Panes not listed are selected, so panes
     /// opened since are included.
     pub deselected: Vec<String>,
+    /// The panes the picker listed, set when it hands over to the console:
+    /// the console must not send to a pane the user has not seen there.
+    #[serde(default)]
+    pub listed: Option<Vec<String>>,
     pub echo: Echo,
 }
 

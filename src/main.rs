@@ -141,9 +141,39 @@ fn draw_console(targets: &[Target], echo: &Echo) {
     let _ = out.flush();
 }
 
-/// One pane of the picker: selected mark, number key, pane id and name
-/// (padded to `id_width` columns), agent, cwd.
-fn list_row(i: usize, t: &Target, id_width: usize, highlighted: bool) -> String {
+/// Columns kept for the cwd on a narrow screen, by shortening pane names.
+const CWD_ROOM: usize = 12;
+
+/// Column widths of the picker, the same for every row. They come from all
+/// panes, not just the shown ones, so scrolling keeps them.
+struct Columns {
+    /// The most the id and name may take.
+    id_room: usize,
+    id: usize,
+    agent: usize,
+}
+
+impl Columns {
+    fn new(targets: &[Target], screen_cols: usize) -> Self {
+        let widest =
+            |width: &dyn Fn(&Target) -> usize| targets.iter().map(width).max().unwrap_or(0);
+        let agent = widest(&|t| t.agent.width()).max(8);
+        let cwd = widest(&|t| t.cwd.width()).min(CWD_ROOM);
+        // The mark and number take 4 columns, the gaps around the agent 3.
+        let id_room = screen_cols.saturating_sub(4 + agent + 3 + cwd);
+        let id = widest(&|t| t.id_and_name(id_room).width());
+        Self { id_room, id, agent }
+    }
+}
+
+/// `s` padded to `width` columns. `{:<width$}` counts characters instead.
+fn pad(s: &str, width: usize) -> String {
+    format!("{s}{}", " ".repeat(width.saturating_sub(s.width())))
+}
+
+/// One pane of the picker: selected mark, number key, pane id and name,
+/// agent, cwd.
+fn list_row(i: usize, t: &Target, columns: &Columns, highlighted: bool) -> String {
     let style = match (highlighted, t.selected) {
         (true, _) => "\x1b[7m",
         (false, true) => "",
@@ -154,21 +184,18 @@ fn list_row(i: usize, t: &Target, id_width: usize, highlighted: bool) -> String 
     } else {
         "○"
     };
-    let id = t.id_and_name();
-    // Not `{:<width$}`, which counts characters rather than columns.
-    let pad = " ".repeat(id_width.saturating_sub(id.width()));
     format!(
-        "{style}{mark} {} {id}{pad}  {:<8} {}\x1b[0m",
+        "{style}{mark} {} {}  {} {}\x1b[0m",
         number(i),
-        t.agent,
+        pad(&t.id_and_name(columns.id_room), columns.id),
+        pad(&t.agent, columns.agent),
         t.cwd
     )
 }
 
 /// The picker's keys, then one row per pane, scrolled to the cursor.
-fn draw_picker(targets: &[Target], picker: &mut Picker) {
-    let rows = terminal_size().1.saturating_sub(1).max(1);
-    let shown = picker.window(targets.len(), rows);
+fn picker_screen(targets: &[Target], picker: &mut Picker, (cols, rows): (usize, usize)) -> String {
+    let shown = picker.window(targets.len(), rows.saturating_sub(1).max(1));
     let scroll = if shown.len() < targets.len() {
         format!(
             "  \x1b[2m({}-{}/{})\x1b[0m",
@@ -183,16 +210,16 @@ fn draw_picker(targets: &[Target], picker: &mut Picker) {
     let mut screen = format!(
         "\x1b[?7l\x1b[?25l\x1b[2J\x1b[H\x1b[1;36mselect\x1b[0m{scroll}  \x1b[2m↑↓: move  ␣: toggle  a: all  ⏎: done\x1b[0m"
     );
-    // Over all panes, not just the shown ones, so scrolling keeps the columns.
-    let id_width = targets
-        .iter()
-        .map(|t| t.id_and_name().width())
-        .max()
-        .unwrap_or(0);
+    let columns = Columns::new(targets, cols);
     for i in shown {
         screen.push_str("\r\n");
-        screen.push_str(&list_row(i, &targets[i], id_width, i == picker.cursor));
+        screen.push_str(&list_row(i, &targets[i], &columns, i == picker.cursor));
     }
+    screen
+}
+
+fn draw_picker(targets: &[Target], picker: &mut Picker) {
+    let screen = picker_screen(targets, picker, terminal_size());
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(screen.as_bytes());
     let _ = out.flush();
@@ -343,9 +370,23 @@ fn deselected(targets: &[Target]) -> Vec<String> {
         .collect()
 }
 
+/// Drops the panes missing from `listed`, the panes the picker showed: one
+/// opened while it was up must not receive keys the user never aimed at it.
+fn keep_listed(targets: &mut Vec<Target>, listed: Option<&[String]>) {
+    if let Some(listed) = listed {
+        targets.retain(|t| listed.contains(&t.pane_id));
+    }
+}
+
 fn run_console() -> Result<(), String> {
     let herdr = Herdr::from_env()?;
     let (mut targets, mut state, screen_rows) = load(&herdr)?;
+    // The picker lists every pane again, so this holds for one console only.
+    keep_listed(&mut targets, state.listed.take().as_deref());
+    if targets.is_empty() {
+        state::clear();
+        return Ok(());
+    }
     let mut echo = std::mem::take(&mut state.echo);
     draw_console(&targets, &echo);
 
@@ -422,6 +463,7 @@ fn run_picker() -> Result<(), String> {
             Pick::Stay => draw_picker(&targets, &mut picker),
             Pick::Done => {
                 state.deselected = deselected(&targets);
+                state.listed = Some(targets.iter().map(|t| t.pane_id.clone()).collect());
                 return switch_to(&state, "console", CONSOLE_HEIGHT);
             }
             Pick::Quit => {
@@ -444,20 +486,89 @@ mod tests {
         assert_eq!(picker_height(4, 6), 5);
     }
 
-    #[test]
-    fn list_rows_align_the_columns_after_id_and_name() {
-        let target = |name: &str| Target {
-            pane_id: "w1:p1".into(),
+    fn target(id: &str, name: &str, agent: &str, cwd: &str) -> Target {
+        Target {
+            pane_id: id.into(),
             name: name.into(),
             label: "title".into(),
-            agent: "claude".into(),
-            cwd: String::new(),
+            agent: agent.into(),
+            cwd: cwd.into(),
             selected: true,
-        };
-        // "w1:p1 (日本)" is 12 columns wide.
-        let named = list_row(0, &target("日本"), 12, false);
-        let unnamed = list_row(1, &target(""), 12, false);
-        assert!(named.contains(" 1 w1:p1 (日本)  claude"), "{named:?}");
-        assert!(unnamed.contains(" 2 w1:p1         claude"), "{unnamed:?}");
+        }
+    }
+
+    /// The picker's rows as seen: styles removed, clipped to `cols`
+    /// characters (the tests that clip use single-width ones only).
+    fn picker_rows(targets: &[Target], cursor: usize, cols: usize, rows: usize) -> Vec<String> {
+        let mut picker = Picker::default();
+        picker.cursor = cursor;
+        let mut screen = picker_screen(targets, &mut picker, (cols, rows));
+        for style in ["\x1b[0m", "\x1b[7m", "\x1b[90m", "\x1b[32m", "\x1b[39m"] {
+            screen = screen.replace(style, "");
+        }
+        screen
+            .split("\r\n")
+            .skip(1)
+            .map(|row| row.chars().take(cols).collect())
+            .collect()
+    }
+
+    #[test]
+    fn picker_aligns_columns_across_ids_names_and_agents() {
+        let targets = [
+            target("w1:p1", "日本", "claude", "/a"),
+            target("w1:p100", "", "antigravity", "/b"),
+            target("w1:p2", "", "", "/c"),
+        ];
+        assert_eq!(
+            picker_rows(&targets, 0, 80, 10),
+            [
+                "● 1 w1:p1 (日本)  claude      /a",
+                "● 2 w1:p100       antigravity /b",
+                "● 3 w1:p2                     /c",
+            ]
+        );
+    }
+
+    #[test]
+    fn scrolling_keeps_the_columns() {
+        let targets = [
+            target("w1:p1", "", "claude", "/a"),
+            target("w1:p2", "", "claude", "/b"),
+            target("w1:p3", "long name", "claude", "/c"),
+        ];
+        let top = picker_rows(&targets, 0, 80, 3);
+        let bottom = picker_rows(&targets, 2, 80, 3);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[1], bottom[0]);
+        assert_eq!(top[0].find("claude"), bottom[1].find("claude"));
+    }
+
+    #[test]
+    fn a_long_name_leaves_room_for_the_cwd_on_a_narrow_screen() {
+        let targets = [
+            target("w1:p1", "", "claude", "/srv/prod"),
+            target("w1:p2", "", "claude", "/srv/test"),
+            target("w1:p10", "1234567890123456", "claude", "/srv/prod"),
+        ];
+        let rows = picker_rows(&targets, 0, 38, 10);
+        assert!(rows[0].ends_with("/srv/prod"), "{rows:?}");
+        assert!(rows[2].contains("w1:p10 (1234…)"), "{rows:?}");
+        assert!(rows[2].ends_with("/srv/prod"), "{rows:?}");
+        // Too narrow for everything: the id and the start of the name stay.
+        let rows = picker_rows(&targets, 0, 20, 10);
+        assert_eq!(rows[2], "● 3 w1:p10 (123…)  c");
+    }
+
+    #[test]
+    fn console_leaves_out_panes_the_picker_did_not_list() {
+        let all = [target("w1:p1", "", "", ""), target("w1:p2", "", "", "")];
+        let mut targets = all.to_vec();
+        keep_listed(&mut targets, Some(&["w1:p1".to_string()]));
+        assert_eq!(targets, all[..1]);
+        // Opened without going through the picker: every pane.
+        let mut targets = all.to_vec();
+        keep_listed(&mut targets, None);
+        assert_eq!(targets, all);
     }
 }

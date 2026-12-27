@@ -71,7 +71,8 @@ there goes to every pane of the current tab (or the panes you choose).
 - While the popup is open, Herdr's prefix key goes to the popup too (prefix
   commands are not available).
 - Panes opened after the popup are not targets until you open the target
-  picker (`Ctrl+]`), which adds them.
+  picker (`Ctrl+]`), which adds them. Panes opened while the picker is open
+  are added the next time you open it.
 - Keys other than typing keys (`Esc`, `Ctrl+d`, ...) are not sent, so the
   popup cannot drive vim, top, and similar programs.
 - `Ctrl+g`, `Ctrl+q`, and `Ctrl+]` cannot be sent.

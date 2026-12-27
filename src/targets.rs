@@ -2,7 +2,8 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PaneInfo {
@@ -61,18 +62,23 @@ pub struct Target {
 }
 
 impl Target {
-    /// The pane id, followed by the name in parentheses if one is set.
-    pub fn id_and_name(&self) -> String {
+    /// The pane id, followed by the name in parentheses if one is set. The
+    /// name is shortened to fit `room` columns, but never below
+    /// `MIN_NAME_WIDTH`; the id is always whole.
+    pub fn id_and_name(&self, room: usize) -> String {
         if self.name.is_empty() {
-            self.pane_id.clone()
-        } else {
-            format!("{} ({})", self.pane_id, self.name)
+            return self.pane_id.clone();
         }
+        let room = room.saturating_sub(self.pane_id.width() + " ()".len());
+        let name = truncate(&self.name, room.max(MIN_NAME_WIDTH));
+        format!("{} ({name})", self.pane_id)
     }
 }
 
-/// Longest name or label, in columns.
+/// Longest name, label or agent, in columns.
 const LABEL_WIDTH: usize = 16;
+/// What is left of a long name on a narrow screen, in columns.
+const MIN_NAME_WIDTH: usize = 4;
 
 /// Every pane in `tab_id`, all selected. The popup console is not a pane, so
 /// the pane it was opened from is included. Panes are in reading order on
@@ -92,33 +98,37 @@ pub fn select(panes: &[PaneInfo], tab_id: &str, places: &[PanePlace], home: &str
         .into_iter()
         .map(|p| Target {
             pane_id: p.pane_id.clone(),
-            name: truncate(non_empty(&p.label).unwrap_or_default(), LABEL_WIDTH),
+            name: truncate(&printable(&p.label).unwrap_or_default(), LABEL_WIDTH),
             label: truncate(&label(p), LABEL_WIDTH),
-            agent: non_empty(&p.agent).unwrap_or_default().to_string(),
-            cwd: tilde(non_empty(&p.cwd).unwrap_or_default(), home),
+            agent: truncate(&printable(&p.agent).unwrap_or_default(), LABEL_WIDTH),
+            cwd: tilde(&printable(&p.cwd).unwrap_or_default(), home),
             selected: true,
         })
         .collect()
 }
 
-fn non_empty(s: &Option<String>) -> Option<&str> {
-    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+/// `s` made safe to draw on one line: control characters (line breaks,
+/// escape sequences) become spaces. None if nothing visible is left.
+fn printable(s: &Option<String>) -> Option<String> {
+    let s = s.as_deref()?.replace(char::is_control, " ");
+    let s = s.trim();
+    (s.width() > 0).then(|| s.to_string())
 }
 
 /// The pane's name, else the terminal title, else the agent, else the last
 /// part of the cwd, else the id.
 fn label(p: &PaneInfo) -> String {
-    if let Some(name) = non_empty(&p.label) {
-        return name.to_string();
+    if let Some(name) = printable(&p.label) {
+        return name;
     }
-    if let Some(title) = non_empty(&p.terminal_title_stripped) {
-        return title.to_string();
+    if let Some(title) = printable(&p.terminal_title_stripped) {
+        return title;
     }
-    if let Some(agent) = non_empty(&p.agent) {
-        return agent.to_string();
+    if let Some(agent) = printable(&p.agent) {
+        return agent;
     }
-    if let Some(cwd) = non_empty(&p.cwd) {
-        let base = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(cwd);
+    if let Some(cwd) = printable(&p.cwd) {
+        let base = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(&cwd);
         if !base.is_empty() {
             return base.to_string();
         }
@@ -136,25 +146,18 @@ fn tilde(path: &str, home: &str) -> String {
     }
 }
 
-/// `s` cut to `width` columns, ending in "…" when cut.
+/// `s` cut to `width` columns, ending in "…" when cut. Cuts between grapheme
+/// clusters, so emoji and accented letters stay whole. Measures whole strings:
+/// the width of an emoji sequence is not the sum of its characters'.
 fn truncate(s: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > width {
-            // Make room for the ellipsis.
-            while used + 1 > width {
-                let Some(last) = out.pop() else { break };
-                used -= last.width().unwrap_or(0);
-            }
-            out.push('…');
-            return out;
-        }
-        used += w;
-        out.push(c);
+    if s.width() <= width {
+        return s.to_string();
     }
-    out
+    s.grapheme_indices(true)
+        .map(|(end, _)| format!("{}…", &s[..end]))
+        .take_while(|cut| cut.width() <= width)
+        .last()
+        .unwrap_or_default()
 }
 
 /// The first pane id in `HERDR_PLUGIN_CONTEXT_JSON`: the tiled pane under the popup.
@@ -250,7 +253,7 @@ mod tests {
         p.terminal_title_stripped = Some("vim main.rs".into());
         p.agent = Some("claude".into());
         let shown =
-            |p: &PaneInfo| select(std::slice::from_ref(p), "w1:t1", &[], "")[0].id_and_name();
+            |p: &PaneInfo| select(std::slice::from_ref(p), "w1:t1", &[], "")[0].id_and_name(80);
         assert_eq!(shown(&p), "w1:p1");
         p.label = Some("  ".into());
         assert_eq!(shown(&p), "w1:p1");
@@ -271,6 +274,52 @@ mod tests {
         assert_eq!(truncate("abcdef", 6), "abcdef");
         assert_eq!(truncate("abcdefg", 6), "abcde…");
         assert_eq!(truncate("日本語です", 6), "日本…");
+        assert_eq!(truncate("abc", 0), "");
+    }
+
+    #[test]
+    fn truncates_emoji_whole_and_within_the_width() {
+        assert_eq!(truncate(&"❤️".repeat(9), 16), "❤️".repeat(7) + "…");
+        assert_eq!(truncate(&"👩‍💻".repeat(9), 16), "👩‍💻".repeat(7) + "…");
+        assert_eq!(truncate("1234567890123👩‍💻", 16), "1234567890123👩‍💻");
+        assert_eq!(truncate(&"e\u{301}".repeat(16), 16), "e\u{301}".repeat(16));
+    }
+
+    #[test]
+    fn long_names_and_agents_are_cut_to_16_columns() {
+        let mut p = pane("w1:p1", "w1:t1");
+        p.label = Some("1234567890123456".into());
+        p.agent = Some("12345678901234567".into());
+        let t = &select(std::slice::from_ref(&p), "w1:t1", &[], "")[0];
+        assert_eq!(t.name, "1234567890123456");
+        assert_eq!(t.agent, "123456789012345…");
+        p.label = Some("12345678901234567".into());
+        let t = &select(&[p], "w1:t1", &[], "")[0];
+        assert_eq!(t.name, "123456789012345…");
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_screen() {
+        let bad = Some("A\r\n\t\x1b[2J\u{9b}B".to_string());
+        let mut p = pane("w1:p1", "w1:t1");
+        p.label = bad.clone();
+        p.agent = bad.clone();
+        p.cwd = bad.clone();
+        let t = &select(std::slice::from_ref(&p), "w1:t1", &[], "")[0];
+        for s in [&t.name, &t.label, &t.agent, &t.cwd] {
+            assert!(!s.contains(char::is_control), "{s:?}");
+            assert!(s.starts_with('A') && s.ends_with('B'), "{s:?}");
+        }
+        p.label = None;
+        p.terminal_title_stripped = bad;
+        assert!(!label(&p).contains(char::is_control));
+    }
+
+    #[test]
+    fn an_invisible_name_counts_as_unset() {
+        let mut p = pane("w1:p1", "w1:t1");
+        p.label = Some("\u{200b}".into());
+        assert_eq!(select(&[p], "w1:t1", &[], "")[0].name, "");
     }
 
     #[test]
