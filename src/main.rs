@@ -141,8 +141,8 @@ fn draw_console(targets: &[Target], echo: &Echo) {
     let _ = out.flush();
 }
 
-/// One pane of the picker: selected mark, number key, pane id (padded to
-/// `id_width`), name, agent, cwd.
+/// One pane of the picker: selected mark, number key, pane id and name
+/// (padded to `id_width` columns), agent, cwd.
 fn list_row(i: usize, t: &Target, id_width: usize, highlighted: bool) -> String {
     let style = match (highlighted, t.selected) {
         (true, _) => "\x1b[7m",
@@ -154,12 +154,12 @@ fn list_row(i: usize, t: &Target, id_width: usize, highlighted: bool) -> String 
     } else {
         "○"
     };
-    let pad = " ".repeat(targets::LABEL_WIDTH.saturating_sub(t.label.width()));
+    let id = t.id_and_name();
+    // Not `{:<width$}`, which counts characters rather than columns.
+    let pad = " ".repeat(id_width.saturating_sub(id.width()));
     format!(
-        "{style}{mark} {} {:<id_width$}  {}{pad}  {:<8} {}\x1b[0m",
+        "{style}{mark} {} {id}{pad}  {:<8} {}\x1b[0m",
         number(i),
-        t.pane_id,
-        t.label,
         t.agent,
         t.cwd
     )
@@ -184,7 +184,11 @@ fn draw_picker(targets: &[Target], picker: &mut Picker) {
         "\x1b[?7l\x1b[?25l\x1b[2J\x1b[H\x1b[1;36mselect\x1b[0m{scroll}  \x1b[2m↑↓: move  ␣: toggle  a: all  ⏎: done\x1b[0m"
     );
     // Over all panes, not just the shown ones, so scrolling keeps the columns.
-    let id_width = targets.iter().map(|t| t.pane_id.width()).max().unwrap_or(0);
+    let id_width = targets
+        .iter()
+        .map(|t| t.id_and_name().width())
+        .max()
+        .unwrap_or(0);
     for i in shown {
         screen.push_str("\r\n");
         screen.push_str(&list_row(i, &targets[i], id_width, i == picker.cursor));
@@ -441,17 +445,19 @@ mod tests {
     }
 
     #[test]
-    fn list_rows_show_pane_ids_in_an_aligned_column() {
-        let target = |id: &str| Target {
-            pane_id: id.into(),
-            label: "name".into(),
-            agent: String::new(),
+    fn list_rows_align_the_columns_after_id_and_name() {
+        let target = |name: &str| Target {
+            pane_id: "w1:p1".into(),
+            name: name.into(),
+            label: "title".into(),
+            agent: "claude".into(),
             cwd: String::new(),
             selected: true,
         };
-        let short = list_row(0, &target("w1:p1"), 6, false);
-        let long = list_row(1, &target("w1:p12"), 6, false);
-        assert!(short.contains(" 1 w1:p1   name"), "{short:?}");
-        assert!(long.contains(" 2 w1:p12  name"), "{long:?}");
+        // "w1:p1 (日本)" is 12 columns wide.
+        let named = list_row(0, &target("日本"), 12, false);
+        let unnamed = list_row(1, &target(""), 12, false);
+        assert!(named.contains(" 1 w1:p1 (日本)  claude"), "{named:?}");
+        assert!(unnamed.contains(" 2 w1:p1         claude"), "{unnamed:?}");
     }
 }

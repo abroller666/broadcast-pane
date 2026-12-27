@@ -153,6 +153,7 @@ mod tests {
         (1..=n)
             .map(|i| Target {
                 pane_id: format!("w1:p{i}"),
+                name: String::new(),
                 label: format!("pane{i}"),
                 agent: String::new(),
                 cwd: String::new(),

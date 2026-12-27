@@ -48,6 +48,8 @@ pub struct Rect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub pane_id: String,
+    /// The name set by the user, or empty.
+    pub name: String,
     /// Short name shown in the console.
     pub label: String,
     /// The agent running in it, or empty.
@@ -58,8 +60,19 @@ pub struct Target {
     pub selected: bool,
 }
 
-/// Longest label, in columns.
-pub const LABEL_WIDTH: usize = 16;
+impl Target {
+    /// The pane id, followed by the name in parentheses if one is set.
+    pub fn id_and_name(&self) -> String {
+        if self.name.is_empty() {
+            self.pane_id.clone()
+        } else {
+            format!("{} ({})", self.pane_id, self.name)
+        }
+    }
+}
+
+/// Longest name or label, in columns.
+const LABEL_WIDTH: usize = 16;
 
 /// Every pane in `tab_id`, all selected. The popup console is not a pane, so
 /// the pane it was opened from is included. Panes are in reading order on
@@ -79,6 +92,7 @@ pub fn select(panes: &[PaneInfo], tab_id: &str, places: &[PanePlace], home: &str
         .into_iter()
         .map(|p| Target {
             pane_id: p.pane_id.clone(),
+            name: truncate(non_empty(&p.label).unwrap_or_default(), LABEL_WIDTH),
             label: truncate(&label(p), LABEL_WIDTH),
             agent: non_empty(&p.agent).unwrap_or_default().to_string(),
             cwd: tilde(non_empty(&p.cwd).unwrap_or_default(), home),
@@ -228,6 +242,20 @@ mod tests {
         assert_eq!(label(&p), "vim main.rs");
         p.label = Some("api server".into());
         assert_eq!(label(&p), "api server");
+    }
+
+    #[test]
+    fn shows_the_name_after_the_id_only_when_set() {
+        let mut p = pane("w1:p1", "w1:t1");
+        p.terminal_title_stripped = Some("vim main.rs".into());
+        p.agent = Some("claude".into());
+        let shown =
+            |p: &PaneInfo| select(std::slice::from_ref(p), "w1:t1", &[], "")[0].id_and_name();
+        assert_eq!(shown(&p), "w1:p1");
+        p.label = Some("  ".into());
+        assert_eq!(shown(&p), "w1:p1");
+        p.label = Some("api server".into());
+        assert_eq!(shown(&p), "w1:p1 (api server)");
     }
 
     #[test]
